@@ -16,8 +16,9 @@
 package com.stratio.cassandra.lucene
 
 import org.apache.cassandra.db.rows.Row
-import org.apache.cassandra.db.{Clustering, DecoratedKey, RangeTombstone, SinglePartitionReadCommand}
+import org.apache.cassandra.db.{Clustering, DecoratedKey, RangeTombstone, SinglePartitionReadCommand, Slice}
 import org.apache.cassandra.index.transactions.IndexTransaction
+import org.apache.cassandra.index.transactions.IndexTransaction.Type.CLEANUP
 import org.apache.cassandra.utils.concurrent.OpOrder
 
 import scala.jdk.CollectionConverters._
@@ -25,6 +26,12 @@ import scala.collection.mutable.ListBuffer
 
 
 /** [[IndexWriter]] for wide rows.
+  *
+  * The rows and deletions passed to this writer are the incoming update, not the data Cassandra
+  * keeps after reconciling it.  An update can be older than data already flushed to disk, for
+  * example when a hint is replayed.  So nothing is written to Lucene until [[commit]], which runs
+  * after the update has been applied and reads the affected rows back from the storage engine.
+  * Lucene is then written with what the base table actually holds.
   *
   * @param service         the service to perform the indexing operation
   * @param key             key of the partition being modified
@@ -41,65 +48,67 @@ class IndexWriterWide(
     transactionType: IndexTransaction.Type)
   extends IndexWriter(service, key, nowInSec, opGroup, transactionType) {
 
-  /** The clustering keys of the rows needing read before write. */
+  /** The clustering keys of the updated rows. */
   private val clusterings = new java.util.TreeSet[Clustering[_]](metadata.comparator)
 
-  /** The rows ready to be written. */
-  private val rows = new java.util.TreeMap[Clustering[_], Row](metadata.comparator)
+  /** The clustering slices covered by range deletions in the update. */
+  private val deletedSlices = new ListBuffer[Slice]()
+
+  /** Whether the update contains a partition deletion. */
+  private var partitionDeleted = false
 
   /** @inheritdoc */
   override def delete() {
-    service.delete(key)
-    clusterings.clear()
-    rows.clear()
+    // Cleanup removes partitions this node no longer owns, and finish() skips commit() for it.
+    if (transactionType == CLEANUP) service.delete(key) else partitionDeleted = true
   }
 
   /** @inheritdoc */
   override def delete(tombstone: RangeTombstone): Unit = {
     val slice = tombstone.deletedSlice
-    service.delete(key, slice)
-    clusterings.removeIf(slice.includes(metadata.comparator, _))
-    rows.keySet.removeIf(slice.includes(metadata.comparator, _))
+    if (transactionType == CLEANUP) service.delete(key, slice) else deletedSlices += slice
   }
 
   /** @inheritdoc */
   override def index(row: Row) {
-    val clustering = row.clustering
-    if (service.needsReadBeforeWrite(key, row)) {
-      tracer.trace("Lucene index doing read before write")
-      clusterings.add(clustering)
-    } else {
-      tracer.trace("Lucene index skipping read before write")
-      rows.put(clustering, row)
-    }
+    clusterings.add(row.clustering)
   }
 
   /** @inheritdoc */
   override def commit() {
-    var rowsToDelete = new ListBuffer[Clustering[_]]()
+    if (partitionDeleted) {
+      // Remove every document of the partition, then restore the rows that are still live,
+      // because the deletion may be older than some of them.
+      service.delete(key)
+      read(SinglePartitionReadCommand.fullPartitionRead(metadata, nowInSec, key)).asScala.foreach(write)
+    } else {
+      deletedSlices.foreach(slice => {
+        service.delete(key, slice)
+        read(SinglePartitionReadCommand.create(metadata, nowInSec, key, slice)).asScala.foreach(write)
+      })
 
-    // Read required rows from storage engine
-    if (!clusterings.isEmpty) {
-      val command = SinglePartitionReadCommand.create(metadata, nowInSec, key, clusterings)
-      read(command).asScala.foreach(row => rows.put(row.clustering(), row))
-      clusterings.iterator().asScala.foreach(clustering => if (rows.get(clustering) == null) rowsToDelete += clustering)
-    }
-
-    // Write rows
-    rows.forEach((clustering, row) => {
-      if (row.hasLiveData(nowInSec, metadata.enforceStrictLiveness )) {
-        tracer.trace("Lucene index writing document")
-        service.upsert(key, row, nowInSec)
-      } else {
-        tracer.trace("Lucene index deleting document")
-        service.delete(key, clustering)
+      if (!clusterings.isEmpty) {
+        val found = new java.util.TreeSet[Clustering[_]](metadata.comparator)
+        read(SinglePartitionReadCommand.create(metadata, nowInSec, key, clusterings)).asScala.foreach(row => {
+          found.add(row.clustering)
+          write(row)
+        })
+        clusterings.forEach(clustering => if (!found.contains(clustering)) {
+          tracer.trace("Lucene index deleting document")
+          service.delete(key, clustering)
+        })
       }
-    })
-
-    rowsToDelete.foreach(clustering => {
-      tracer.trace("Lucene index deleting document")
-      service.delete(key, clustering)
-    })
+    }
   }
 
+  /** Writes a row read from the storage engine to Lucene. */
+  private[this] def write(row: Row): Unit = {
+    if (row.hasLiveData(nowInSec, metadata.enforceStrictLiveness)) {
+      tracer.trace("Lucene index writing document")
+      service.upsert(key, row, nowInSec)
+    } else {
+      tracer.trace("Lucene index deleting document")
+      service.delete(key, row.clustering)
+    }
+  }
 }

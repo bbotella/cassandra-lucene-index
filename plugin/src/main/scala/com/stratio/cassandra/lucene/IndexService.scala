@@ -61,7 +61,6 @@ abstract class IndexService(
   val schema = options.schema
   val regulars = metadata.regularColumns().asScala.toSet
   val mappedRegulars = regulars.map(_.name.toString).filter(schema.mappedCells.contains)
-  val mapsMultiCell = regulars.exists(x => x.`type`.isMultiCell && schema.mapsCell(x.name.toString))
   val mapsPrimaryKey = metadata.primaryKeyColumns().asScala.exists(x => schema.mapsCell(x.name.toString))
 
   val excludedDataCenter= options.excludedDataCenters.contains(DatabaseDescriptor.getLocalDataCenter)
@@ -161,17 +160,6 @@ abstract class IndexService(
     */
   def term(key: DecoratedKey): Term = {
     partitionMapper.term(key)
-  }
-
-  /** Returns if SSTables can contain additional columns of the specified row so read-before-write
-    * is required prior to indexing.
-    *
-    * @param key the partition key
-    * @param row the row
-    * @return `true` if read-before-write is required, `false` otherwise
-    */
-  def needsReadBeforeWrite(key: DecoratedKey, row: Row): Boolean = {
-    mapsMultiCell || !mappedRegulars.subsetOf(row.columns.asScala.map(_.name.toString).toSet)
   }
 
   /**

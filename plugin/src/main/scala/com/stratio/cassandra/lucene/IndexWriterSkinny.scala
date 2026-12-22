@@ -18,7 +18,7 @@ package com.stratio.cassandra.lucene
 import org.apache.cassandra.db.rows.Row
 import org.apache.cassandra.db.{DecoratedKey, RangeTombstone, SinglePartitionReadCommand}
 import org.apache.cassandra.index.transactions.IndexTransaction
-import org.apache.cassandra.index.transactions.IndexTransaction.Type.COMPACTION
+import org.apache.cassandra.index.transactions.IndexTransaction.Type.CLEANUP
 import org.apache.cassandra.utils.concurrent.OpOrder
 
 /** [[IndexWriter]] for skinny rows.
@@ -38,12 +38,13 @@ class IndexWriterSkinny(
     transactionType: IndexTransaction.Type)
   extends IndexWriter(service, key, nowInSec, opGroup, transactionType) {
 
-  private var row: Option[Row] = None
+  /** Whether the update touched the partition's row or deleted the partition. */
+  private var modified = false
 
   /** @inheritdoc */
   override def delete() {
-    service.delete(key)
-    row = None
+    // Cleanup removes partitions this node no longer owns, and finish() skips commit() for it.
+    if (transactionType == CLEANUP) service.delete(key) else modified = true
   }
 
   /** @inheritdoc */
@@ -53,28 +54,26 @@ class IndexWriterSkinny(
 
   /** @inheritdoc */
   override def index(row: Row) {
-    this.row = Option(row)
+    modified = true
   }
 
-  /** @inheritdoc */
+  /** Indexes the row the storage engine holds after the update, not the row in the update.
+    *
+    * The update can be older than data already flushed to disk, for example when a hint is
+    * replayed, so the row is always read back before Lucene is written.
+    */
   override def commit() {
-    row.map(
-      row => {
-        if (transactionType == COMPACTION || service.needsReadBeforeWrite(key, row)) {
-          tracer.trace("Lucene index reading before write")
-          val command = SinglePartitionReadCommand.fullPartitionRead(metadata, nowInSec, key)
-          val readRows = read(command)
-          if (readRows.hasNext) readRows.next else row
-        } else row
-      }).foreach(
-      row => {
-        if (row.hasLiveData(nowInSec, metadata.enforceStrictLiveness )) {
-          tracer.trace("Lucene index writing document")
-          service.upsert(key, row, nowInSec)
-        } else {
-          tracer.trace("Lucene index deleting document")
-          service.delete(key)
-        }
-      })
+    if (!modified) return
+
+    tracer.trace("Lucene index reading before write")
+    val readRows = read(SinglePartitionReadCommand.fullPartitionRead(metadata, nowInSec, key))
+    val row = if (readRows.hasNext) Some(readRows.next) else None
+    if (row.exists(_.hasLiveData(nowInSec, metadata.enforceStrictLiveness))) {
+      tracer.trace("Lucene index writing document")
+      service.upsert(key, row.get, nowInSec)
+    } else {
+      tracer.trace("Lucene index deleting document")
+      service.delete(key)
+    }
   }
 }
